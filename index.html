@@ -672,7 +672,7 @@
         <button class="ctl-btn" id="audio-btn" aria-pressed="false">環境音效</button>
         <button class="ctl-btn" id="shot-btn">截圖</button>
         <button class="ctl-btn" id="autorotate" aria-pressed="true">自動旋轉</button>
-        <button class="ctl-btn" id="meteors">流星雨</button>
+        <button class="ctl-btn" id="meteors" aria-pressed="false">流星雨</button>
         <button class="ctl-btn" id="labels" aria-pressed="true">標籤</button>
         <button class="ctl-btn" id="bloom" aria-pressed="true">輝光</button>
         <button class="ctl-btn" id="speed" aria-label="時間速度">速度 ×1</button>
@@ -3452,8 +3452,33 @@
         var streakTex = streakTexture();
         var meteors = [];
         var meteorQueue = [];
+        /* 流星雨 is an on/off toggle: on = an opening burst, then a steady
+           shower until switched off; off = no meteors at all, and any
+           in-flight or queued ones are cleared immediately. */
+        var meteorsOn = false;
+        var nextShowerMeteor = 0;
+        function clearMeteors() {
+          meteorQueue.length = 0;
+          meteors.forEach(function (m) {
+            scene.remove(m.sprite);
+            m.mat.dispose();
+          });
+          meteors.length = 0;
+        }
+        function setMeteors(on) {
+          meteorsOn = on;
+          document.getElementById('meteors').setAttribute('aria-pressed', on ? 'true' : 'false');
+          if (on) {
+            var now = performance.now();
+            for (var i = 0; i < 14; i++) meteorQueue.push(now + i * rand(90, 260));
+            nextShowerMeteor = now + rand(300, 700);
+          } else {
+            clearMeteors();
+          }
+        }
 
         function spawnMeteor() {
+          if (!meteorsOn || calibrationMode) return;
           var meteorColors = [0xeaf2ff, 0xbfffe0, 0xffe0b8, 0xd8e8ff];
           var mat = new THREE.SpriteMaterial({
             map: streakTex,
@@ -3974,8 +3999,11 @@
         });
 
         document.getElementById('meteors').addEventListener('click', function () {
-          for (var i = 0; i < 14; i++) meteorQueue.push(performance.now() + i * rand(90, 260));
-          closeDrawers();
+          setMeteors(!meteorsOn);
+          toast(meteorsOn ? '流星雨開' : '流星雨關');
+          // closing the drawer on switch-on reveals the shower; leaving it
+          // open on switch-off lets the button's off state be seen
+          if (meteorsOn) closeDrawers();
         });
 
         /* view toggles: labels, bloom, time speed */
@@ -4373,7 +4401,11 @@
           goToDestination(stop.dest);
           tourNavigating = false;
           if (stop.meteors) {
-            for (var i = 0; i < 16; i++) meteorQueue.push(performance.now() + i * rand(120, 320));
+            // the tour finale switches the shower on through the same
+            // toggle, so the button state stays truthful and it can be
+            // switched off again afterwards
+            setMeteors(true);
+            toast('流星雨開');
           }
         }
         function startTour() {
@@ -5231,7 +5263,6 @@
 
         /* ================= main loop ================= */
         var clock = new THREE.Clock();
-        var nextAmbientMeteor = performance.now() + rand(2500, 6000);
         var lastAltUpdate = performance.now();
         var simTime = 0;
         var tmpV = new THREE.Vector3(), tmpV2 = new THREE.Vector3();
@@ -5389,14 +5420,21 @@
             if (!flightMode && !tonightOn && !gyroOn) controls.update();
             else if (tonightOn && !gyroOn) { /* drag-look sets orientation */ }
 
-            // meteors: queued shower + occasional ambient one
-            while (meteorQueue.length && meteorQueue[0] <= now) {
-              meteorQueue.shift();
-              if (!calibrationMode) spawnMeteor();
-            }
-            if (!reducedMotion && !calibrationMode && now > nextAmbientMeteor) {
-              spawnMeteor();
-              nextAmbientMeteor = now + rand(4500, 9500);
+            // meteors: only while the 流星雨 toggle is on — the queued
+            // opening burst first, then a steady shower until switched
+            // off (switching off clears the queue and active meteors)
+            if (meteorsOn && !calibrationMode) {
+              while (meteorQueue.length && meteorQueue[0] <= now) {
+                meteorQueue.shift();
+                spawnMeteor();
+              }
+              if (now >= nextShowerMeteor) {
+                spawnMeteor();
+                nextShowerMeteor = now + (reducedMotion ? rand(1200, 2200) : rand(280, 650));
+              }
+            } else {
+              // drop stale queued bursts (e.g. queued during calibration)
+              while (meteorQueue.length && meteorQueue[0] <= now) meteorQueue.shift();
             }
             for (var m = meteors.length - 1; m >= 0; m--) {
               var met = meteors[m];
