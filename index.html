@@ -292,6 +292,7 @@
         color: #ffe2e6;
         font-size: 14px;
         line-height: 1.5;
+        cursor: pointer;
       }
 
       /* Phones (and short landscape screens): chrome collapses to a slim
@@ -765,12 +766,31 @@
         'use strict';
 
         var errorBox = document.getElementById('error-overlay');
+        var sceneReady = false; // set after the first successfully rendered frame
         function showError(msg) {
           errorBox.style.display = 'block';
-          errorBox.textContent = '星空載入遇到問題：' + msg + '。請重新整理頁面再試。';
+          errorBox.textContent = '星空遇到問題：' + msg + '。撳此關閉，或重新整理頁面再試。';
         }
+        function hideError() {
+          errorBox.style.display = 'none';
+        }
+        errorBox.addEventListener('click', hideError);
         window.addEventListener('error', function (e) {
-          showError(e.message || '未知錯誤');
+          // Resource load failures (e.g. web fonts) also land here, with the
+          // element as target; they are not fatal to the scene.
+          if (e.target && e.target !== window) return;
+          var msg = e.message || '';
+          if (sceneReady) {
+            // The sky is already up and rendering. Transient errors after
+            // load — notably the sanitized cross-origin "Script error."
+            // iOS Safari can surface when the share sheet disturbs the
+            // viewport/WebGL context — must not raise a permanent
+            // "loading failed" banner over a working scene. Persistent
+            // frame failures are reported by animate() instead.
+            if (window.console && console.warn) console.warn('星空：忽略載入後錯誤', msg);
+            return;
+          }
+          showError(msg && msg !== 'Script error.' ? msg : '未知錯誤');
         });
 
         if (typeof THREE === 'undefined') {
@@ -5241,15 +5261,34 @@
             }
           }
         }
+        var lastResizeW = 0, lastResizeH = 0, lastResizePR = 0;
         function onResize() {
-          camera.aspect = window.innerWidth / window.innerHeight;
+          var w = window.innerWidth, h = window.innerHeight;
+          // iOS can report a transient 0 size while the share sheet or
+          // rotation transition is in flight; resizing to that breaks the
+          // renderer/composer and surfaces as a script error.
+          if (!w || !h) return;
+          camera.aspect = w / h;
           camera.fov = calibrationMode && camera.aspect < 0.8 ? 72 : 55;
           camera.updateProjectionMatrix();
-          renderer.setPixelRatio(pixelRatio);
-          renderer.setSize(window.innerWidth, window.innerHeight);
-          if (composer) {
-            composer.setPixelRatio(pixelRatio);
-            composer.setSize(window.innerWidth, window.innerHeight);
+          if (w === lastResizeW && h === lastResizeH && pixelRatio === lastResizePR) {
+            layoutInfo();
+            if (!panel.hidden) updateFovReadout();
+            return;
+          }
+          lastResizeW = w; lastResizeH = h; lastResizePR = pixelRatio;
+          try {
+            renderer.setPixelRatio(pixelRatio);
+            renderer.setSize(w, h);
+            if (composer) {
+              composer.setPixelRatio(pixelRatio);
+              composer.setSize(w, h);
+            }
+          } catch (err) {
+            // Composer render-target resize can fail under GPU pressure;
+            // fall back to plain rendering instead of erroring out.
+            if (composer && bloomOn) setBloom(false);
+            try { renderer.setSize(w, h); } catch (err2) { /* next frame retries */ }
           }
           var scale = 0.5 * renderer.domElement.height;
           shaderMats.forEach(function (m) {
@@ -5258,7 +5297,34 @@
           layoutInfo();
           if (!panel.hidden) updateFovReadout();
         }
-        window.addEventListener('resize', onResize);
+        // Coalesce resize bursts (toolbar collapse, share sheet) into one
+        // resize per frame instead of reallocating render targets per event.
+        var resizeQueued = false;
+        function queueResize() {
+          if (resizeQueued) return;
+          resizeQueued = true;
+          requestAnimationFrame(function () {
+            resizeQueued = false;
+            onResize();
+          });
+        }
+        window.addEventListener('resize', queueResize);
+        window.addEventListener('orientationchange', function () { setTimeout(onResize, 250); });
+        // Returning from the share sheet / background can change the
+        // viewport or lose the WebGL context without a resize event.
+        document.addEventListener('visibilitychange', function () {
+          if (!document.hidden) queueResize();
+        });
+        window.addEventListener('pageshow', queueResize);
+        renderer.domElement.addEventListener('webglcontextlost', function (e) {
+          e.preventDefault(); // allow the context to be restored
+          toast('畫面暫時中斷，正在回復…');
+        });
+        renderer.domElement.addEventListener('webglcontextrestored', function () {
+          lastResizeW = 0; lastResizeH = 0; // force a full resize
+          onResize();
+          toast('畫面已回復');
+        });
         layoutInfo();
 
         /* ================= main loop ================= */
@@ -5269,6 +5335,7 @@
         // adaptive quality: step pixel ratio down, then bloom off, if a
         // device cannot hold a smooth frame rate
         var frameEma = 16, slowSince = 0, qualityStep = 0, bootAt = performance.now();
+        var frameErrors = 0; // consecutive failed frames; see animate() catch
 
         function animate() {
           requestAnimationFrame(animate);
@@ -5452,9 +5519,28 @@
             updateReadout();
             if (composer && bloomOn) composer.render();
             else renderer.render(scene, camera);
+            sceneReady = true;
+            if (frameErrors) {
+              frameErrors = 0;
+              hideError();
+            }
           } catch (err) {
-            showError(err && err.message ? err.message : String(err));
-            throw err;
+            // A single bad frame (share-sheet/context hiccup) must not
+            // raise a permanent banner, and must not be rethrown into the
+            // global handler. If bloom is on, its render targets are the
+            // usual casualty: drop bloom and retry plain next frame.
+            if (composer && bloomOn) {
+              setBloom(false);
+              frameErrors = 0;
+              return;
+            }
+            frameErrors++;
+            if (window.console && console.warn) console.warn('星空：幀錯誤', err);
+            // Only a persistent failure (~1.5s of bad frames) is reported,
+            // and it clears itself as soon as a frame succeeds again.
+            if (frameErrors === 90) {
+              showError(err && err.message ? err.message : String(err));
+            }
           }
         }
         animate();
